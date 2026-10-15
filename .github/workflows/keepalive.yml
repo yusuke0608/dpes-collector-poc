@@ -1,0 +1,131 @@
+# 監視ワークフローの keepalive（GitHub による自動停止の防止）。
+#
+# 背景: 公開リポジトリでは「60日間リポジトリに動きがない」と、GitHub が schedule 実行の
+#   ワークフローを自動で止める（uptime.yml も対象。最終 push 2026-09-14 のままだと 11/13 ごろ停止）。
+#   止まっても警報は出ないため、外部死活監視が無言で途絶える。
+# やること（新しい Secret は不要。GITHUB_TOKEN だけを使う）:
+#   1) enable  : uptime.yml とこのファイルの状態を見て、active / 無活動で停止(disabled_inactivity) なら
+#                GitHub API で「有効」にする（active なら変化なし）。手動で止めたもの(disabled_manually)は
+#                オーナーの意思なので触らず、警告だけ出す。
+#   2) activity: 既定ブランチの最終コミットが QUIET_DAYS(40)日以上前のときだけ、目印ファイル
+#                .github/keepalive.txt の日付を書き換えるコミットを1つ作る（約40日に1回。毎回はコミットしない）。
+#                「API で有効化するだけでは60日の期限は延びない」という報告もあるため、確実な方法として併用する。
+# 安全（公開リポジトリ）:
+#   - Secret を一切参照しない。外部 action・checkout を使わない（gh / jq はランナー標準搭載）。
+#   - トークン権限はジョブごとに最小（enable = actions:write のみ / activity = contents:write のみ）。
+#   - きっかけは schedule と手動実行(workflow_dispatch・書込権限者のみ)だけ。PR やフォークからは動かない。
+#   - ログに出るのはワークフロー名・状態・日付・コミットSHAだけ。
+# 監視を意図的に止めたい時: Actions 画面で uptime.yml を Disable すれば（= disabled_manually）、この keepalive は触らない。
+# 目印ファイルを .github/workflows/ の下に置かないこと（GITHUB_TOKEN はワークフローファイルを書き換えられない）。
+name: Keepalive
+
+on:
+  schedule:
+    - cron: "17 3 * * 1,4" # 月・木 03:17 UTC（12:17 JST）。遅延・取りこぼしがあっても期限までに何度も機会がある
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  enable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Keep scheduled workflows enabled
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOWS: uptime.yml keepalive.yml
+        run: |
+          set -euo pipefail
+          failed=0
+          for wf in $WORKFLOWS; do
+            # 1つ失敗しても残りは必ず処理し、最後にまとめて失敗にする（失敗すると GitHub からオーナーへ通知メール）。
+            if ! state=$(gh api "repos/$REPO/actions/workflows/$wf" --jq .state); then
+              echo "::error::$wf の状態を取得できませんでした"
+              failed=1
+              continue
+            fi
+            case "$state" in
+              active|disabled_inactivity)
+                if ! gh api -X PUT "repos/$REPO/actions/workflows/$wf/enable" --silent; then
+                  echo "::error::$wf の有効化 API が失敗しました (state=$state)"
+                  failed=1
+                  continue
+                fi
+                after=$(gh api "repos/$REPO/actions/workflows/$wf" --jq .state || echo "unknown")
+                echo "$wf: $state -> $after"
+                if [ "$after" != "active" ]; then
+                  echo "::error::$wf を有効にできませんでした (state=$after)"
+                  failed=1
+                fi
+                ;;
+              disabled_manually)
+                echo "::warning::$wf は手動で停止中のため触りません（監視を再開するなら Actions 画面で Enable）"
+                ;;
+              *)
+                echo "::error::$wf の状態が想定外です (state=$state)"
+                failed=1
+                ;;
+            esac
+          done
+          exit "$failed"
+
+  activity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Touch marker only when the default branch has been quiet
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MARKER: .github/keepalive.txt
+          QUIET_DAYS: "40"
+        run: |
+          set -euo pipefail
+          branch=$(gh api "repos/$REPO" --jq .default_branch)
+          last=$(gh api "repos/$REPO/commits/$branch" --jq .commit.committer.date)
+          age=$(jq -nr --arg d "$last" '((now - ($d | fromdateiso8601)) / 86400) | floor')
+          echo "${branch} の最終コミット: ${last}（${age}日前・基準 ${QUIET_DAYS}日）"
+          if [ "$age" -lt "$QUIET_DAYS" ]; then
+            echo "最近動きがあるのでコミットしません"
+            exit 0
+          fi
+
+          # 既存の目印ファイルの sha（更新に必要）。無ければ新規作成。それ以外の失敗は止める。
+          err=$(mktemp)
+          if ! sha=$(gh api "repos/$REPO/contents/$MARKER?ref=$branch" --jq .sha 2>"$err"); then
+            if grep -q "HTTP 404" "$err"; then
+              sha=""
+              echo "目印ファイルが無いので新規作成します"
+            else
+              cat "$err" >&2
+              exit 1
+            fi
+          fi
+
+          today=$(date -u +%Y-%m-%d)
+          content=$(printf '%s\n' \
+            "# Keepalive の目印ファイル（.github/workflows/keepalive.yml が自動で更新します。消さないでください）。" \
+            "# 公開リポジトリは60日間動きがないと schedule のワークフロー（外部死活監視）が自動停止するため、" \
+            "# 既定ブランチの最終コミットが${QUIET_DAYS}日以上前になった時だけ、下の日付を書き換えるコミットを作ります。" \
+            "last-activity: $today" | base64 | tr -d '\n')
+          set -- -X PUT "repos/$REPO/contents/$MARKER" \
+            -f "message=chore(keepalive): 監視の自動停止を防ぐため目印ファイルを更新 ($today)" \
+            -f "content=$content" \
+            -f "branch=$branch"
+          if [ -n "$sha" ]; then
+            set -- "$@" -f "sha=$sha"
+          fi
+          new=$(gh api "$@" --jq .commit.sha)
+          echo "コミットしました: $new"
